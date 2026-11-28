@@ -2,12 +2,19 @@
 Container Security Assessment Platform — Streamlit Dashboard
 """
 
+import sys
+import os
 import json
 import datetime
 import streamlit as st
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+
+# Ensure project root is on sys.path when launched via `streamlit run dashboard/app.py`
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 
 from dashboard.api_client import APIClient
 
