@@ -10,12 +10,14 @@ from detection.kubernetes_rules import (
     KUBERNETES_RULES,
     check_privileged_pod,
     check_root_user,
-    check_hostpath_mounts,
-    check_host_network,
-    check_excessive_rbac,
+    check_hostpath_volumes,
+    check_host_namespaces,
+    check_overpermissive_rbac,
     check_anonymous_access,
     check_missing_security_context,
-    check_missing_network_policies,
+    check_missing_network_policy,
+    check_insecure_kubelet,
+    check_insecure_image,
 )
 
 
@@ -28,6 +30,7 @@ def secure_pod():
         "resource_type": "pod",
         "name": "secure-pod",
         "namespace": "production",
+        "network_policy_count": 1,
         "spec": {
             "securityContext": {"runAsNonRoot": True, "runAsUser": 1000},
             "containers": [
@@ -54,6 +57,7 @@ def insecure_pod():
         "resource_type": "pod",
         "name": "insecure-pod",
         "namespace": "default",
+        "network_policy_count": 0,
         "spec": {
             "securityContext": {"runAsUser": 0},
             "containers": [
@@ -78,28 +82,21 @@ def insecure_rbac():
         "resource_type": "role",
         "name": "admin-all",
         "namespace": "default",
-        "spec": {
+        "raw_config": {
             "rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]
         },
     }
 
 
 @pytest.fixture
-def anon_binding():
+def anon_service_account():
     return {
-        "resource_type": "clusterrolebinding",
-        "name": "anon-bind",
-        "namespace": "",
-        "spec": {
-            "subjects": [
-                {
-                    "kind": "User",
-                    "name": "system:anonymous",
-                    "apiGroup": "rbac.authorization.k8s.io",
-                }
-            ],
-            "roleRef": {"kind": "ClusterRole", "name": "cluster-admin"},
-        },
+        "resource_type": "serviceaccount",
+        "name": "default",
+        "namespace": "default",
+        "labels": {"kube-apiserver": "--anonymous-auth=true"},
+        "annotations": {},
+        "raw_config": {"automountServiceAccountToken": True},
     }
 
 
@@ -145,50 +142,51 @@ def test_check_root_user_not_found(secure_pod):
 
 
 # ---------------------------------------------------------------------------
-# K003 — HostPath mounts
+# K003 — HostPath volumes
 # ---------------------------------------------------------------------------
-def test_check_hostpath_found(insecure_pod):
-    result = check_hostpath_mounts(insecure_pod)
+def test_check_hostpath_volumes_found(insecure_pod):
+    result = check_hostpath_volumes(insecure_pod)
     assert result is not None
     assert result["rule_id"] == "K003"
 
 
-def test_check_hostpath_not_found(secure_pod):
-    result = check_hostpath_mounts(secure_pod)
+def test_check_hostpath_volumes_not_found(secure_pod):
+    result = check_hostpath_volumes(secure_pod)
     assert result is None
 
 
 # ---------------------------------------------------------------------------
-# K004 — Host network
+# K004 — Host namespaces
 # ---------------------------------------------------------------------------
-def test_check_host_network_found(insecure_pod):
-    result = check_host_network(insecure_pod)
+def test_check_host_namespaces_found(insecure_pod):
+    result = check_host_namespaces(insecure_pod)
     assert result is not None
     assert result["rule_id"] == "K004"
 
 
-def test_check_host_network_not_found(secure_pod):
-    result = check_host_network(secure_pod)
+def test_check_host_namespaces_not_found(secure_pod):
+    result = check_host_namespaces(secure_pod)
     assert result is None
 
 
 # ---------------------------------------------------------------------------
-# K005 — Excessive RBAC
+# K005 — Overpermissive RBAC
 # ---------------------------------------------------------------------------
-def test_check_excessive_rbac_found(insecure_rbac):
-    result = check_excessive_rbac(insecure_rbac)
+def test_check_overpermissive_rbac_found(insecure_rbac):
+    result = check_overpermissive_rbac(insecure_rbac)
     assert result is not None
     assert result["rule_id"] == "K005"
-    assert result["severity"] == "CRITICAL"
+    assert result["severity"] == "HIGH"
 
 
 # ---------------------------------------------------------------------------
 # K006 — Anonymous access
 # ---------------------------------------------------------------------------
-def test_check_anonymous_access_found(anon_binding):
-    result = check_anonymous_access(anon_binding)
+def test_check_anonymous_access_found(anon_service_account):
+    result = check_anonymous_access(anon_service_account)
     assert result is not None
     assert result["rule_id"] == "K006"
+    assert result["severity"] == "CRITICAL"
 
 
 # ---------------------------------------------------------------------------
@@ -206,25 +204,44 @@ def test_check_missing_security_context_not_found(secure_pod):
 
 
 # ---------------------------------------------------------------------------
-# K008 — Missing network policies
+# K008 — Missing network policy
 # ---------------------------------------------------------------------------
-def test_check_missing_network_policies():
+def test_check_missing_network_policy_found():
     ns_config = {
         "resource_type": "namespace",
         "name": "default",
         "namespace": "default",
         "spec": {},
-        "network_policies": [],
+        "network_policy_count": 0,
     }
-    result = check_missing_network_policies(ns_config)
+    result = check_missing_network_policy(ns_config)
     assert result is not None
     assert result["rule_id"] == "K008"
+
+
+def test_check_missing_network_policy_not_found(secure_pod):
+    result = check_missing_network_policy(secure_pod)
+    assert result is None
+
+
+# ---------------------------------------------------------------------------
+# K010 — Insecure image
+# ---------------------------------------------------------------------------
+def test_check_insecure_image_found(insecure_pod):
+    result = check_insecure_image(insecure_pod)
+    assert result is not None
+    assert result["rule_id"] == "K010"
+
+
+def test_check_insecure_image_not_found(secure_pod):
+    result = check_insecure_image(secure_pod)
+    assert result is None
 
 
 # ---------------------------------------------------------------------------
 # All rules list
 # ---------------------------------------------------------------------------
 def test_kubernetes_rules_list_not_empty():
-    assert len(KUBERNETES_RULES) >= 8
+    assert len(KUBERNETES_RULES) == 10
     for rule_fn in KUBERNETES_RULES:
         assert callable(rule_fn)

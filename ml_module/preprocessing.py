@@ -93,7 +93,10 @@ class ConfigPreprocessor:
         # Image tag
         image = str(config.get("image", ""))
         tag = str(config.get("tag", ""))
-        uses_latest = tag in ("latest", "") or image.endswith(":latest") or ":" not in image
+        if tag:
+            uses_latest = tag == "latest"
+        else:
+            uses_latest = image.endswith(":latest") or ":" not in image
         features["image_uses_latest_tag"] = 1.0 if uses_latest else 0.0
 
         # Read-only root filesystem
