@@ -6,7 +6,7 @@ services, namespaces, RBAC configurations, and network policies.
 """
 
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -546,6 +546,74 @@ class KubernetesDiscovery:
         return policies
 
     # ------------------------------------------------------------------
+    # Authorized read-only etcd discovery & check (A5)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def check_etcd_endpoint(
+        host: str = "127.0.0.1",
+        port: int = 2379,
+        timeout: float = 2.0,
+        use_tls: bool = False,
+    ) -> dict:
+        """Perform a safe, read-only signature check against an etcd HTTP endpoint.
+
+        Queries ``/version`` only (never reads ``/v3/kv/*`` keys or Secrets).
+        Matches Choi et al. (2024) Section III-B / Table 2 signatures.
+        """
+        import requests
+
+        scheme = "https" if use_tls else "http"
+        base = f"{scheme}://{host}:{port}"
+        result: dict[str, Any] = {
+            "endpoint": f"{base}/version",
+            "reachable": False,
+            "is_etcd": False,
+            "unauthenticated": False,
+            "status_code": None,
+            "etcd_version": None,
+        }
+        try:
+            resp = requests.get(f"{base}/version", timeout=timeout, verify=use_tls)
+            result["reachable"] = True
+            result["status_code"] = resp.status_code
+            if resp.status_code == 200:
+                try:
+                    data = resp.json()
+                    if isinstance(data, dict) and "etcdserver" in data:
+                        result["is_etcd"] = True
+                        result["unauthenticated"] = True
+                        result["etcd_version"] = data.get("etcdserver")
+                except Exception:  # noqa: BLE001
+                    pass
+            elif resp.status_code == 404 and "404 page not found" in (resp.text or "").lower():
+                result["is_etcd"] = True
+        except Exception as exc:  # noqa: BLE001
+            result["error"] = str(exc)
+        return result
+
+    def get_etcd_resources(self, namespace: str = "kube-system") -> list:
+        """Collect etcd pods/services in ``kube-system`` (best-effort, read-only)."""
+        if not self.connected or self.core_api is None:
+            return []
+        etcd_items: list = []
+        try:
+            for pod in self.get_pods(namespace=namespace):
+                name = str(pod.get("name") or "").lower()
+                comp = str((pod.get("labels") or {}).get("component") or "").lower()
+                if "etcd" in name or comp == "etcd":
+                    etcd_items.append(pod)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Could not read etcd pods from %s: %s", namespace, exc)
+        try:
+            for svc in self.get_services(namespace=namespace):
+                if "etcd" in str(svc.get("name") or "").lower():
+                    etcd_items.append(svc)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Could not read etcd services from %s: %s", namespace, exc)
+        return etcd_items
+
+    # ------------------------------------------------------------------
     # Full discovery
     # ------------------------------------------------------------------
 
@@ -584,16 +652,20 @@ class KubernetesDiscovery:
         discovery["services"] = self.get_services(namespace=namespace)
         discovery["rbac"] = self.get_roles_and_bindings(namespace=namespace)
         discovery["network_policies"] = self.get_network_policies(namespace=namespace)
+        discovery["etcd_resources"] = (
+            [] if namespace == "kube-system" else self.get_etcd_resources(namespace="kube-system")
+        )
 
         logger.info(
             "Kubernetes discovery complete: %d namespaces, %d pods (ns), "
-            "%d pods (all), %d deployments, %d services, %d network policies",
+            "%d pods (all), %d deployments, %d services, %d network policies, %d etcd resources",
             len(discovery["namespaces"]),
             len(discovery["pods"]),
             len(discovery["all_pods"]),
             len(discovery["deployments"]),
             len(discovery["services"]),
             len(discovery["network_policies"]),
+            len(discovery["etcd_resources"]),
         )
 
         return discovery

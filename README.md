@@ -10,7 +10,7 @@ An intelligent security assessment platform for identifying security misconfigur
 
 - **Docker Environment Discovery** — Automatic container and image inventory
 - **Kubernetes Security Assessment** — Pod, deployment, RBAC, and network policy analysis
-- **Misconfiguration Detection** — 20 rule-based security checks (D001–D010, K001–K010)
+- **Misconfiguration Detection** — 22 rule-based security checks (D001–D011, K001–K011)
 - **Vulnerability Intelligence** — CVE correlation via NVD, CISA KEV, and OSV
 - **Risk Scoring & Prioritization** — Weighted risk formula with 4 risk levels
 - **Remediation Recommendations** — Actionable fixes with secure config examples
@@ -84,11 +84,11 @@ streamlit run dashboard/app.py
 
 ## Security Checks
 
-### Docker Rules (D001–D010)
-Privileged containers, root user, Docker socket mounts, excessive capabilities, host network, sensitive mounts, exposed ports, missing resource limits, insecure images, API exposure.
+### Docker Rules (D001–D011)
+Privileged containers, root user, Docker socket mounts, excessive capabilities, host network, sensitive mounts, exposed ports, missing resource limits, insecure images, Docker API exposure (A1), exposed/unauthenticated Docker Registry API (A2).
 
-### Kubernetes Rules (K001–K010)
-Privileged pods, root user, HostPath mounts, host network, excessive RBAC, anonymous access, missing security context, missing network policies, insecure kubelet, etcd access controls.
+### Kubernetes Rules (K001–K011)
+Privileged pods, root user, HostPath mounts, host network, excessive RBAC, anonymous access (A3), missing security context, missing network policies, insecure kubelet (A4), insecure images, etcd access controls (A5).
 
 ## Risk Scoring
 

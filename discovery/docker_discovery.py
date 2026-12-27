@@ -272,11 +272,86 @@ class DockerDiscovery:
                 "read_only_rootfs": host_config.get("ReadonlyRootfs", False),
                 "env": safe_env,
                 "labels": config.get("Labels", {}),
+                "registry_exposure": self._probe_local_registry_if_bound(
+                    host_config.get("PortBindings") or {},
+                    network_settings.get("Ports") or {},
+                ),
             }
         except NotFound:
             return {"error": f"Container {container_id} not found"}
         except DockerException as exc:
             return {"error": str(exc)}
+
+    # ------------------------------------------------------------------
+    # Authorized read-only Docker Registry API check (A2)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def check_registry_endpoint(
+        host: str = "127.0.0.1",
+        port: int = 5000,
+        timeout: float = 2.0,
+        use_tls: bool = False,
+    ) -> dict:
+        """Perform a safe, read-only signature check against a Docker Registry API.
+
+        Checks the ``Docker-Distribution-Api-Version`` header on ``/v2/`` and
+        optionally counts repositories on ``/v2/_catalog`` when unauthenticated.
+        Never issues mutating HTTP requests (no PUT/DELETE).
+        """
+        import requests
+
+        scheme = "https" if use_tls else "http"
+        base = f"{scheme}://{host}:{port}"
+        result: dict[str, Any] = {
+            "endpoint": f"{base}/v2/",
+            "reachable": False,
+            "is_registry": False,
+            "unauthenticated": False,
+            "status_code": None,
+            "api_version": None,
+            "repository_count": None,
+        }
+        try:
+            resp = requests.get(f"{base}/v2/", timeout=timeout, verify=use_tls)
+            result["reachable"] = True
+            result["status_code"] = resp.status_code
+            api_ver = resp.headers.get("Docker-Distribution-Api-Version")
+            if api_ver:
+                result["is_registry"] = True
+                result["api_version"] = api_ver
+            if resp.status_code == 200 and result["is_registry"]:
+                result["unauthenticated"] = True
+                try:
+                    cat = requests.get(f"{base}/v2/_catalog", timeout=timeout, verify=use_tls)
+                    if cat.status_code == 200:
+                        data = cat.json()
+                        repos = data.get("repositories") if isinstance(data, dict) else None
+                        if isinstance(repos, list):
+                            result["repository_count"] = len(repos)
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            result["error"] = str(exc)
+        return result
+
+    def _probe_local_registry_if_bound(
+        self, port_bindings: dict, ports: dict
+    ) -> dict | None:
+        """Probe localhost only when a container explicitly publishes port 5000."""
+        for mapping in (port_bindings, ports):
+            if not isinstance(mapping, dict):
+                continue
+            for port_proto, bindings in mapping.items():
+                if str(port_proto).split("/")[0] == "5000" and bindings:
+                    first = bindings[0] if isinstance(bindings, list) else None
+                    host_port = (
+                        int(first["HostPort"])
+                        if isinstance(first, dict) and str(first.get("HostPort", "")).isdigit()
+                        else 5000
+                    )
+                    return self.check_registry_endpoint(host="127.0.0.1", port=host_port)
+        return None
 
     # ------------------------------------------------------------------
     # Full discovery

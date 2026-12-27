@@ -1020,6 +1020,94 @@ REMEDIATION_DB: dict[str, dict] = {
         ],
         "priority": "CRITICAL",
     },
+
+    "D011": {
+        "title": "Secure Exposed Docker Registry API (A2)",
+        "description": (
+            "The Docker Registry HTTP API (default port 5000) is exposed without "
+            "authentication or TLS. As shown in Choi et al. (IEEE Access 2024), "
+            "unauthenticated registries leak repository lists via /v2/_catalog and "
+            "allow attackers to pull private images or replace images with tampered builds."
+        ),
+        "impact_description": (
+            "Attackers can enumerate and download proprietary container images, extract "
+            "hardcoded credentials or source code, and — if registry writes/deletes are "
+            "enabled — overwrite production images to deploy malicious payloads."
+        ),
+        "recommendation": (
+            "1. Enable authentication using htpasswd, bearer token auth, or a reverse proxy.\n"
+            "2. Enable TLS using REGISTRY_HTTP_TLS_CERTIFICATE and REGISTRY_HTTP_TLS_KEY.\n"
+            "3. Disable image deletion (REGISTRY_STORAGE_DELETE_ENABLED=false) unless needed.\n"
+            "4. Bind port 5000 to loopback or private network interfaces only (avoid 0.0.0.0).\n"
+            "5. Restrict external access with firewall rules or a VPN."
+        ),
+        "secure_config_example": (
+            "# Secure Docker Registry v2 configuration:\n"
+            "docker run -d \\\n"
+            "  -p 127.0.0.1:5000:5000 \\\n"
+            "  -e REGISTRY_AUTH=htpasswd \\\n"
+            "  -e REGISTRY_AUTH_HTPASSWD_REALM='Registry Realm' \\\n"
+            "  -e REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd \\\n"
+            "  -e REGISTRY_HTTP_TLS_CERTIFICATE=/certs/domain.crt \\\n"
+            "  -e REGISTRY_HTTP_TLS_KEY=/certs/domain.key \\\n"
+            "  -e REGISTRY_STORAGE_DELETE_ENABLED=false \\\n"
+            "  -v /path/to/auth:/auth:ro \\\n"
+            "  -v /path/to/certs:/certs:ro \\\n"
+            "  registry:2.8.3"
+        ),
+        "references": [
+            "https://distribution.github.io/distribution/about/configuration/",
+            "https://docs.docker.com/registry/deploying/",
+            "https://doi.org/10.1109/ACCESS.2024.3514751",
+        ],
+        "priority": "HIGH",
+    },
+
+    "K011": {
+        "title": "Restrict and Encrypt etcd Access (A5)",
+        "description": (
+            "etcd is the key-value store containing all Kubernetes cluster state, "
+            "including Secrets, ConfigMaps, and RBAC definitions. Exposing ports "
+            "2379/2380 without client certificate authentication or TLS lets unauthorized "
+            "clients read or alter the entire control plane state."
+        ),
+        "impact_description": (
+            "Compromising etcd is equivalent to full cluster-admin takeover. Attackers can "
+            "extract Secrets, service account tokens, and credentials, inject rogue pods "
+            "or ClusterRoleBindings, and persist inside the cluster."
+        ),
+        "recommendation": (
+            "1. Set --client-cert-auth=true and --peer-client-cert-auth=true on etcd.\n"
+            "2. Configure CA-signed TLS certificates with --cert-file, --key-file, "
+            "--trusted-ca-file, --peer-cert-file, --peer-key-file, and --peer-trusted-ca-file.\n"
+            "3. Disable --auto-tls and --peer-auto-tls in production.\n"
+            "4. Bind --listen-client-urls to https://127.0.0.1:2379 or a private control-plane IP.\n"
+            "5. Block external access to ports 2379 and 2380 with firewall rules and NetworkPolicies.\n"
+            "6. Enable encryption at rest for Secrets using an EncryptionConfiguration resource."
+        ),
+        "secure_config_example": (
+            "# Hardened etcd static pod flags:\n"
+            "command:\n"
+            "  - etcd\n"
+            "  - --listen-client-urls=https://127.0.0.1:2379\n"
+            "  - --client-cert-auth=true\n"
+            "  - --cert-file=/etc/kubernetes/pki/etcd/server.crt\n"
+            "  - --key-file=/etc/kubernetes/pki/etcd/server.key\n"
+            "  - --trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt\n"
+            "  - --peer-client-cert-auth=true\n"
+            "  - --peer-cert-file=/etc/kubernetes/pki/etcd/peer.crt\n"
+            "  - --peer-key-file=/etc/kubernetes/pki/etcd/peer.key\n"
+            "  - --peer-trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt\n"
+            "  - --auto-tls=false\n"
+            "  - --peer-auto-tls=false"
+        ),
+        "references": [
+            "https://kubernetes.io/docs/tasks/administer-cluster/configure-upgrade-etcd/",
+            "https://www.cisecurity.org/benchmark/kubernetes",
+            "https://doi.org/10.1109/ACCESS.2024.3514751",
+        ],
+        "priority": "CRITICAL",
+    },
 }
 
 

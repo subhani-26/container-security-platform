@@ -18,6 +18,7 @@ from detection.kubernetes_rules import (
     check_missing_network_policy,
     check_insecure_kubelet,
     check_insecure_image,
+    check_etcd_exposure,
 )
 
 
@@ -242,6 +243,94 @@ def test_check_insecure_image_not_found(secure_pod):
 # All rules list
 # ---------------------------------------------------------------------------
 def test_kubernetes_rules_list_not_empty():
-    assert len(KUBERNETES_RULES) == 10
+    assert len(KUBERNETES_RULES) == 11
     for rule_fn in KUBERNETES_RULES:
         assert callable(rule_fn)
+
+
+# ---------------------------------------------------------------------------
+# K011 — etcd exposure / insecure access controls (A5)
+# ---------------------------------------------------------------------------
+def test_check_etcd_exposure_insecure_pod():
+    etcd_pod = {
+        "resource_type": "pod",
+        "name": "etcd-node1",
+        "namespace": "kube-system",
+        "labels": {"component": "etcd"},
+        "spec": {
+            "containers": [
+                {
+                    "name": "etcd",
+                    "image": "registry.k8s.io/etcd:3.5.9-0",
+                    "command": [
+                        "etcd",
+                        "--listen-client-urls=http://0.0.0.0:2379",
+                        "--client-cert-auth=false",
+                        "--auto-tls=true",
+                    ],
+                }
+            ]
+        },
+    }
+    result = check_etcd_exposure(etcd_pod)
+    assert result is not None
+    assert result["rule_id"] == "K011"
+    assert result["severity"] == "CRITICAL"
+    assert "--client-cert-auth" in result["evidence"]
+    assert "plaintext" in result["evidence"]
+    assert "--auto-tls=true" in result["evidence"]
+
+
+def test_check_etcd_exposure_nodeport_service():
+    etcd_svc = {
+        "resource_type": "service",
+        "name": "etcd-external",
+        "namespace": "kube-system",
+        "spec": {"type": "NodePort", "ports": [{"port": 2379}]},
+    }
+    result = check_etcd_exposure(etcd_svc)
+    assert result is not None
+    assert result["rule_id"] == "K011"
+    assert "NodePort" in result["evidence"]
+
+
+def test_check_etcd_exposure_secure_pod():
+    etcd_pod = {
+        "resource_type": "pod",
+        "name": "etcd-node1",
+        "namespace": "kube-system",
+        "labels": {"component": "etcd"},
+        "spec": {
+            "containers": [
+                {
+                    "name": "etcd",
+                    "image": "registry.k8s.io/etcd:3.5.9-0",
+                    "command": [
+                        "etcd",
+                        "--listen-client-urls=https://127.0.0.1:2379",
+                        "--client-cert-auth=true",
+                        "--peer-client-cert-auth=true",
+                        "--cert-file=/etc/kubernetes/pki/etcd/server.crt",
+                        "--key-file=/etc/kubernetes/pki/etcd/server.key",
+                        "--auto-tls=false",
+                    ],
+                }
+            ]
+        },
+    }
+    assert check_etcd_exposure(etcd_pod) is None
+
+
+def test_check_etcd_endpoint_mocked():
+    from unittest.mock import MagicMock, patch
+    from discovery.kubernetes_discovery import KubernetesDiscovery
+
+    resp = MagicMock(status_code=200)
+    resp.json.return_value = {"etcdserver": "3.3.12", "etcdcluster": "3.3.0"}
+    with patch("requests.get", return_value=resp):
+        result = KubernetesDiscovery.check_etcd_endpoint("127.0.0.1", 2379)
+
+    assert result["reachable"] is True
+    assert result["is_etcd"] is True
+    assert result["unauthenticated"] is True
+    assert result["etcd_version"] == "3.3.12"

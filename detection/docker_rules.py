@@ -368,6 +368,110 @@ def check_docker_api_exposure(config: dict) -> dict | None:
 
 
 # -----------------------------------------------------------------------
+# D011 — Exposed / unauthenticated Docker Registry API (A2)
+# -----------------------------------------------------------------------
+_REGISTRY_IMAGE_INDICATORS = ("registry:", "registry/", "distribution/distribution", "library/registry")
+
+
+def _is_registry_container(config: dict) -> bool:
+    image = str(config.get("image") or "").lower()
+    name = str(config.get("container_name") or config.get("name") or "").lower()
+    if image == "registry" or any(ind in image for ind in _REGISTRY_IMAGE_INDICATORS):
+        return True
+    if "docker-registry" in name or name == "registry":
+        return True
+    for mapping in (config.get("port_bindings") or {}, config.get("ports") or {}):
+        if isinstance(mapping, dict):
+            for port_proto, bindings in mapping.items():
+                if str(port_proto).split("/")[0] == "5000" and bindings is not None:
+                    return True
+    return False
+
+
+def check_docker_registry_exposure(config: dict) -> dict | None:
+    """D011 — Detect exposed or unauthenticated Docker Registry API (A2)."""
+    evidence_parts: list[str] = []
+
+    # Live read-only probe result attached by DockerDiscovery (if performed)
+    probe = config.get("registry_exposure") or {}
+    if isinstance(probe, dict) and probe.get("unauthenticated"):
+        repo_count = probe.get("repository_count")
+        detail = f" ({repo_count} repo(s) visible on /v2/_catalog)" if repo_count is not None else ""
+        evidence_parts.append(
+            f"unauthenticated HTTP {probe.get('status_code', 200)} on {probe.get('endpoint', '/v2/')}{detail}"
+        )
+
+    is_registry = _is_registry_container(config)
+    if is_registry:
+        env_raw = config.get("env") or []
+        env_keys: set[str] = set()
+        env_map: dict[str, str] = {}
+        for var in env_raw:
+            if isinstance(var, str) and "=" in var:
+                k, v = var.split("=", 1)
+                env_keys.add(k.upper())
+                env_map[k.upper()] = v.strip()
+
+        # Check port 5000 binding on all interfaces
+        for source_name, mapping in (
+            ("port binding", config.get("port_bindings") or {}),
+            ("port", config.get("ports") or {}),
+        ):
+            if not isinstance(mapping, dict):
+                continue
+            for port_proto, bindings in mapping.items():
+                if str(port_proto).split("/")[0] != "5000" or not bindings:
+                    continue
+                for b in bindings:
+                    host_ip = (b.get("HostIp") or "") if isinstance(b, dict) else ""
+                    if host_ip in ("", "0.0.0.0", "::"):
+                        evidence_parts.append(
+                            f"{source_name} {port_proto} exposed on {host_ip or '0.0.0.0'}"
+                        )
+                        break
+
+        # Check missing authentication / TLS env vars on a registry container
+        image = str(config.get("image") or "").lower()
+        looks_like_registry = (
+            image == "registry"
+            or any(ind in image for ind in _REGISTRY_IMAGE_INDICATORS)
+            or "registry" in str(config.get("container_name") or config.get("name") or "").lower()
+        )
+        if looks_like_registry:
+            auth_val = env_map.get("REGISTRY_AUTH", "").lower()
+            if not auth_val or auth_val == "none":
+                evidence_parts.append("REGISTRY_AUTH not configured")
+            if "REGISTRY_HTTP_TLS_CERTIFICATE" not in env_keys:
+                evidence_parts.append("REGISTRY_HTTP_TLS_CERTIFICATE not configured (plaintext HTTP)")
+
+    # Explicit config hint for testing / custom collectors
+    if config.get("registry_unauthenticated"):
+        evidence_parts.append("registry_unauthenticated=True")
+
+    if evidence_parts:
+        return {
+            "rule_id": "D011",
+            "title": "Exposed or unauthenticated Docker Registry API (A2)",
+            "severity": "HIGH",
+            "description": (
+                "The Docker Registry HTTP API (default port 5000) appears to be "
+                "exposed without authentication or TLS. Unauthenticated access to "
+                "/v2/_catalog allows adversaries to enumerate and pull private images, "
+                "and write-enabled registries risk malicious image replacement."
+            ),
+            "evidence": "; ".join(dict.fromkeys(evidence_parts)),
+            "remediation": (
+                "Enable authentication (REGISTRY_AUTH=htpasswd or token auth) and TLS "
+                "(REGISTRY_HTTP_TLS_CERTIFICATE / REGISTRY_HTTP_TLS_KEY), disable delete "
+                "unless required, bind to internal interfaces only, and restrict port 5000 "
+                "with firewall rules."
+            ),
+            "category": "registry_exposure",
+        }
+    return None
+
+
+# -----------------------------------------------------------------------
 # Rule registry
 # -----------------------------------------------------------------------
 
@@ -382,6 +486,7 @@ DOCKER_RULES: list = [
     check_missing_resource_limits,
     check_insecure_image,
     check_docker_api_exposure,
+    check_docker_registry_exposure,
 ]
 
 
