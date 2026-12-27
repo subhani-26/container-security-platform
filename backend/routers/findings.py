@@ -1,12 +1,14 @@
 """
-Findings router – GET /findings, GET /findings/{id}
+Findings router - GET /findings, GET /findings/{id}
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from datetime import datetime
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from database.connection import get_db
@@ -22,13 +24,17 @@ router = APIRouter()
 
 class FindingOut(BaseModel):
     id: int
-    scan_id: int
-    container_id: Optional[int] = None
+    scan_id: str
     rule_id: Optional[str] = None
-    rule_name: Optional[str] = None
+    resource_type: Optional[str] = None
+    resource_name: Optional[str] = None
     severity: Optional[str] = None
+    title: Optional[str] = None
     description: Optional[str] = None
-    details: Optional[Dict[str, Any]] = None
+    evidence: Optional[str] = None
+    remediation: Optional[str] = None
+    category: Optional[str] = None
+    created_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
@@ -41,7 +47,7 @@ class FindingOut(BaseModel):
 
 @router.get("/findings", response_model=List[FindingOut])
 def list_findings(
-    scan_id: Optional[int] = None,
+    scan_id: Optional[str] = None,
     severity: Optional[str] = None,
     rule_id: Optional[str] = None,
     skip: int = 0,
@@ -53,7 +59,7 @@ def list_findings(
     if scan_id is not None:
         q = q.filter(Finding.scan_id == scan_id)
     if severity is not None:
-        q = q.filter(Finding.severity == severity.upper())
+        q = q.filter(func.upper(Finding.severity) == severity.upper())
     if rule_id is not None:
         q = q.filter(Finding.rule_id == rule_id)
     return q.offset(skip).limit(limit).all()
