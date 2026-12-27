@@ -29,6 +29,11 @@ from detection.docker_rules import get_all_docker_rules
 from detection.kubernetes_rules import get_all_kubernetes_rules
 from discovery.docker_discovery import DockerDiscovery
 from discovery.kubernetes_discovery import KubernetesDiscovery
+from backend.services.report_service import (
+    build_report_data,
+    save_html_report,
+    save_json_report,
+)
 from remediation.recommendations import RemediationEngine
 from risk_engine.prioritization import RiskPrioritizer
 from vulnerability.cve_correlator import CVECorrelator
@@ -160,6 +165,9 @@ class ScanService:
             scan.summary_json = json.dumps(summary)
             db.commit()
 
+            # Auto-export JSON & HTML reports to reports/ (best-effort)
+            self._export_reports_best_effort(db, active_scan_id)
+
             return {
                 "scan_id": active_scan_id,
                 "status": "completed",
@@ -274,6 +282,9 @@ class ScanService:
             scan.summary_json = json.dumps(summary)
             db.commit()
 
+            # Auto-export JSON & HTML reports to reports/ (best-effort)
+            self._export_reports_best_effort(db, active_scan_id)
+
             return {
                 "scan_id": active_scan_id,
                 "status": "completed",
@@ -289,6 +300,17 @@ class ScanService:
             if scan is not None:
                 self._mark_scan_failed(db, scan, str(exc))
             return {"scan_id": active_scan_id, "status": "failed", "error": str(exc)}
+
+    @staticmethod
+    def _export_reports_best_effort(db: Session, scan_id: str) -> None:
+        """Persist JSON and HTML report files after scan completion."""
+        try:
+            report_data = build_report_data(db, scan_id)
+            if report_data is not None:
+                save_json_report(report_data, scan_id)
+                save_html_report(report_data, scan_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not auto-export reports for scan %s: %s", scan_id, exc)
 
     # ------------------------------------------------------------------ #
     # Scan lifecycle helpers
