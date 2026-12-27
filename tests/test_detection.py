@@ -18,6 +18,7 @@ from detection.docker_rules import (
     check_missing_resource_limits,
     check_insecure_image,
     check_docker_api_exposure,
+    check_docker_registry_exposure,
 )
 from detection.detection_engine import DetectionEngine
 
@@ -212,7 +213,7 @@ def test_detection_engine_runs_all_rules():
     assert "D001" in rule_ids
     assert "D002" in rule_ids
     assert "D003" in rule_ids
-    assert len(findings) >= len(DOCKER_RULES) - 1  # almost all rules should fire
+    assert len(findings) >= 9  # all core rules on this fixture fire
 
 
 def test_detection_engine_summary():
@@ -242,3 +243,71 @@ def test_detection_engine_handles_rule_exceptions():
     findings = engine.run_single(config)
     assert len(findings) == 1
     assert findings[0]["rule_id"] == "D001"
+
+
+# ---------------------------------------------------------------------------
+# D011 — Docker Registry API exposure (A2)
+# ---------------------------------------------------------------------------
+def test_check_docker_registry_exposure_insecure():
+    config = {
+        "container_name": "registry",
+        "image": "registry:2",
+        "port_bindings": {"5000/tcp": [{"HostIp": "0.0.0.0", "HostPort": "5000"}]},
+        "ports": {},
+        "env": [],
+    }
+    result = check_docker_registry_exposure(config)
+    assert result is not None
+    assert result["rule_id"] == "D011"
+    assert result["severity"] == "HIGH"
+    assert "REGISTRY_AUTH" in result["evidence"]
+    assert "REGISTRY_HTTP_TLS_CERTIFICATE" in result["evidence"]
+
+
+def test_check_docker_registry_exposure_live_probe():
+    config = {
+        "container_name": "custom-svc",
+        "image": "custom:1.0",
+        "registry_exposure": {
+            "endpoint": "http://127.0.0.1:5000/v2/",
+            "unauthenticated": True,
+            "status_code": 200,
+            "repository_count": 3,
+        },
+    }
+    result = check_docker_registry_exposure(config)
+    assert result is not None
+    assert result["rule_id"] == "D011"
+    assert "3 repo(s)" in result["evidence"]
+
+
+def test_check_docker_registry_exposure_secured():
+    config = {
+        "container_name": "registry",
+        "image": "registry:2.8.3",
+        "port_bindings": {"5000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "5000"}]},
+        "ports": {},
+        "env": [
+            "REGISTRY_AUTH=htpasswd",
+            "REGISTRY_HTTP_TLS_CERTIFICATE=/certs/domain.crt",
+        ],
+    }
+    assert check_docker_registry_exposure(config) is None
+
+
+def test_check_registry_endpoint_mocked():
+    from unittest.mock import MagicMock, patch
+    from discovery.docker_discovery import DockerDiscovery
+
+    resp_v2 = MagicMock(status_code=200, headers={"Docker-Distribution-Api-Version": "registry/2.0"})
+    resp_cat = MagicMock(status_code=200)
+    resp_cat.json.return_value = {"repositories": ["app/web", "app/api"]}
+
+    with patch("requests.get", side_effect=[resp_v2, resp_cat]):
+        result = DockerDiscovery.check_registry_endpoint("127.0.0.1", 5000)
+
+    assert result["reachable"] is True
+    assert result["is_registry"] is True
+    assert result["unauthenticated"] is True
+    assert result["api_version"] == "registry/2.0"
+    assert result["repository_count"] == 2

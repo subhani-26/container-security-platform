@@ -245,6 +245,11 @@ class ScanService:
                 item_copy.setdefault("resource_type", "networkpolicy")
                 all_resources.append(item_copy)
 
+            for item in inventory.get("etcd_resources", []):
+                item_copy = dict(item)
+                item_copy.setdefault("resource_type", "etcd")
+                all_resources.append(item_copy)
+
             # 2. Store K8s resources
             self._store_k8s_resources(db, active_scan_id, all_resources)
 

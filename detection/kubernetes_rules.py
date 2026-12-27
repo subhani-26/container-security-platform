@@ -536,6 +536,137 @@ def check_insecure_image(config: dict) -> dict | None:
 
 
 # -----------------------------------------------------------------------
+# K011 — Exposed or insecure etcd access controls (A5)
+# -----------------------------------------------------------------------
+def _is_etcd_resource(config: dict) -> bool:
+    rtype = str(config.get("resource_type") or "").lower()
+    name = str(config.get("name") or "").lower()
+    labels = config.get("labels") or {}
+    if rtype == "etcd":
+        return True
+    if str(labels.get("component") or "").lower() == "etcd":
+        return True
+    if "etcd" in name:
+        return True
+    spec = _spec(config)
+    for container in spec.get("containers", []) or []:
+        if "etcd" in str(container.get("image") or "").lower() or "etcd" in str(container.get("name") or "").lower():
+            return True
+    return False
+
+
+def _flag_value(args: list[str], flag: str) -> str | None:
+    """Extract the value of ``--flag=val`` or ``--flag val`` from a command/args list."""
+    for idx, arg in enumerate(args):
+        if arg.startswith(flag + "="):
+            return arg.split("=", 1)[1].strip()
+        if arg == flag and idx + 1 < len(args):
+            return str(args[idx + 1]).strip()
+    return None
+
+
+def check_etcd_exposure(config: dict) -> dict | None:
+    """K011 — Detect exposed or insecurely configured etcd instances (A5)."""
+    evidence_parts: list[str] = []
+
+    # Live read-only probe result (if attached by KubernetesDiscovery)
+    probe = config.get("etcd_exposure") or {}
+    if isinstance(probe, dict) and probe.get("unauthenticated"):
+        ver = f" (version={probe['etcd_version']})" if probe.get("etcd_version") else ""
+        evidence_parts.append(
+            f"unauthenticated etcd response on {probe.get('endpoint', 'port 2379')}{ver}"
+        )
+
+    if config.get("etcd_unauthenticated"):
+        evidence_parts.append("etcd_unauthenticated=True")
+
+    if _is_etcd_resource(config):
+        spec = _spec(config)
+        rtype = str(config.get("resource_type") or "").lower()
+
+        # Check Service exposure on etcd client/peer ports (2379 / 2380)
+        if rtype == "service":
+            svc_type = str(spec.get("type") or config.get("type") or "ClusterIP")
+            for p in spec.get("ports", []) or config.get("ports", []) or []:
+                port_num = p.get("port") if isinstance(p, dict) else p
+                if str(port_num) in ("2379", "2380") and svc_type in ("NodePort", "LoadBalancer"):
+                    evidence_parts.append(f"Service type '{svc_type}' exposes etcd port {port_num}")
+
+        # Check Pod/Deployment etcd container flags & ports
+        for container in spec.get("containers", []) or []:
+            cname = container.get("name", "etcd")
+            raw_args = [str(a) for a in (container.get("command") or []) + (container.get("args") or [])]
+
+            if raw_args:
+                cca = _flag_value(raw_args, "--client-cert-auth")
+                if cca is None or cca.lower() == "false":
+                    evidence_parts.append(f"{cname}: --client-cert-auth is disabled or unset")
+
+                pcca = _flag_value(raw_args, "--peer-client-cert-auth")
+                if pcca is not None and pcca.lower() == "false":
+                    evidence_parts.append(f"{cname}: --peer-client-cert-auth=false")
+
+                cert_file = _flag_value(raw_args, "--cert-file")
+                key_file = _flag_value(raw_args, "--key-file")
+                if not cert_file or not key_file:
+                    evidence_parts.append(f"{cname}: --cert-file/--key-file not configured (no TLS)")
+
+                listen_urls = _flag_value(raw_args, "--listen-client-urls") or ""
+                if listen_urls:
+                    for url in listen_urls.split(","):
+                        u = url.strip().lower()
+                        if u.startswith("http://") and "127.0.0.1" not in u and "localhost" not in u:
+                            evidence_parts.append(f"{cname}: plaintext non-loopback --listen-client-urls={u}")
+                        elif "0.0.0.0" in u and u.startswith("http://"):
+                            evidence_parts.append(f"{cname}: plaintext --listen-client-urls={u}")
+
+                auto_tls = _flag_value(raw_args, "--auto-tls")
+                if auto_tls and auto_tls.lower() == "true":
+                    evidence_parts.append(f"{cname}: --auto-tls=true")
+
+                peer_auto_tls = _flag_value(raw_args, "--peer-auto-tls")
+                if peer_auto_tls and peer_auto_tls.lower() == "true":
+                    evidence_parts.append(f"{cname}: --peer-auto-tls=true")
+
+            # Direct port 2379/2380 exposure with hostIP=0.0.0.0
+            for p in container.get("ports", []) or []:
+                if not isinstance(p, dict):
+                    continue
+                cport = str(p.get("containerPort") or "")
+                host_ip = str(p.get("hostIP") or "")
+                if cport in ("2379", "2380") and host_ip == "0.0.0.0":
+                    evidence_parts.append(f"{cname}: etcd port {cport} bound to 0.0.0.0")
+
+        # Annotations/labels hints
+        for source_name in ("labels", "annotations"):
+            for key, value in (config.get(source_name) or {}).items():
+                combined = f"{key}={value}".lower()
+                if "client-cert-auth=false" in combined or "etcd-auth=false" in combined:
+                    evidence_parts.append(f"{source_name}: {key}={value}")
+
+    if evidence_parts:
+        return {
+            "rule_id": "K011",
+            "title": "Exposed or insecure etcd access controls (A5)",
+            "severity": "CRITICAL",
+            "description": (
+                "etcd stores all Kubernetes cluster state, configurations, and Secrets. "
+                "Exposing port 2379/2380 without client certificate authentication or TLS "
+                "lets attackers read cluster credentials and take over the control plane."
+            ),
+            "evidence": "; ".join(dict.fromkeys(evidence_parts)),
+            "remediation": (
+                "Set --client-cert-auth=true and --peer-client-cert-auth=true, configure "
+                "--cert-file, --key-file, and --trusted-ca-file with CA-signed certificates "
+                "(disable --auto-tls), bind --listen-client-urls to loopback or private IPs "
+                "over https://, and restrict ports 2379/2380 via firewall rules."
+            ),
+            "category": "etcd_security",
+        }
+    return None
+
+
+# -----------------------------------------------------------------------
 # Rule registry
 # -----------------------------------------------------------------------
 
@@ -550,6 +681,7 @@ KUBERNETES_RULES: list = [
     check_missing_network_policy,
     check_insecure_kubelet,
     check_insecure_image,
+    check_etcd_exposure,
 ]
 
 
