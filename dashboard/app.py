@@ -384,8 +384,8 @@ def fetch_risk_assessments(scan_id: str | None = None) -> list[dict]:
 
 
 @st.cache_data(ttl=30)
-def fetch_report(scan_id: str) -> dict:
-    return client.get_report(scan_id)
+def fetch_report(scan_id: str, save: bool = False) -> dict:
+    return client.get_report(scan_id, save=save)
 
 
 # ─────────────────────────────────────────────
@@ -556,7 +556,8 @@ def trigger_scan(kind: str, alive: bool, namespace: str = "default", include_vul
         st.cache_data.clear()
         st.success(f"{kind} scan queued ({short_id(result['scan_id'])}). Refresh in a few seconds for results.")
     else:
-        st.error(f"Could not start {kind} scan. Check backend logs or Docker/Kubernetes availability.")
+        detail = f" Details: {client.last_error}" if client.last_error else ""
+        st.error(f"Could not start {kind} scan.{detail}")
 
 
 # ─────────────────────────────────────────────
@@ -1166,10 +1167,19 @@ elif page == "Reports":
             if not alive:
                 st.error("Backend API is offline.")
             else:
-                with st.spinner("Building report..."):
-                    report_data = fetch_report(selected_scan_id)
-                    st.session_state["report_data"] = report_data
-                    st.session_state["report_scan_id"] = selected_scan_id
+                with st.spinner("Building and saving report..."):
+                    report_data = fetch_report(selected_scan_id, save=True)
+                    if report_data:
+                        st.session_state["report_data"] = report_data
+                        st.session_state["report_scan_id"] = selected_scan_id
+                        saved = report_data.get("saved_files")
+                        if saved:
+                            st.caption(
+                                f"Saved to reports/: `{saved.get('html', '')}` and `{saved.get('json', '')}`"
+                            )
+                    else:
+                        detail = f" ({client.last_error})" if client.last_error else ""
+                        st.error(f"Failed to generate report{detail}")
 
         report_data = (
             st.session_state.get("report_data")
@@ -1185,8 +1195,24 @@ elif page == "Reports":
             meta = report_data.get("scan") or report_data.get("metadata", {})
             risk_sum = report_data.get("risk_summary", {})
 
-            dl1, dl2, _ = st.columns([1.2, 1.2, 3])
-            dl1.download_button(
+            html_bytes = client.download_report_file(selected_scan_id, fmt="html")
+            dl1, dl2, dl3, _ = st.columns([1.2, 1.2, 1.35, 1.8])
+            if html_bytes:
+                dl1.download_button(
+                    "Download HTML",
+                    data=html_bytes,
+                    file_name=f"report_{short_id(selected_scan_id)}.html",
+                    mime="text/html",
+                    width="stretch",
+                )
+            else:
+                dl1.button(
+                    "Download HTML",
+                    disabled=True,
+                    help=client.last_error or "HTML report unavailable",
+                    width="stretch",
+                )
+            dl2.download_button(
                 "Download JSON",
                 data=json.dumps(report_data, indent=2, default=str),
                 file_name=f"report_{short_id(selected_scan_id)}.json",
@@ -1194,7 +1220,7 @@ elif page == "Reports":
                 width="stretch",
             )
             if findings_data:
-                dl2.download_button(
+                dl3.download_button(
                     "Download Findings CSV",
                     data=pd.DataFrame(findings_data).to_csv(index=False),
                     file_name=f"findings_{short_id(selected_scan_id)}.csv",
