@@ -239,7 +239,9 @@ if page == "Overview":
     st.subheader("Recent Scans")
     if scans:
         df_scans = pd.DataFrame(scans)
-        display_cols = [c for c in ["id", "type", "status", "started_at", "completed_at"] if c in df_scans.columns]
+        display_cols = [c for c in ["id", "scan_type", "type", "status", "started_at", "completed_at"] if c in df_scans.columns]
+        if "scan_type" in display_cols and "type" in display_cols:
+            display_cols.remove("type")
         st.dataframe(df_scans[display_cols] if display_cols else df_scans, use_container_width=True)
     else:
         st.info("No scans have been run yet. Go to the **Scans** page to start one.")
@@ -294,12 +296,13 @@ elif page == "Scans":
 
         # Build display table with status badges
         for i, row in df.iterrows():
+            scan_type_val = row.get("scan_type") or row.get("type", "N/A")
             with st.expander(
-                f"📋 Scan `{row.get('id', i)}` — Type: {row.get('type', 'N/A')} — Status: {row.get('status', 'N/A')}",
+                f"📋 Scan `{row.get('id', i)}` — Type: {scan_type_val} — Status: {row.get('status', 'N/A')}",
                 expanded=False,
             ):
                 detail_col1, detail_col2, detail_col3 = st.columns(3)
-                detail_col1.metric("Type", row.get("type", "N/A"))
+                detail_col1.metric("Type", scan_type_val)
                 detail_col2.metric("Status", row.get("status", "N/A"))
                 detail_col3.metric("Started", str(row.get("started_at", "N/A"))[:19])
 
@@ -352,7 +355,8 @@ elif page == "Findings":
             resource = finding.get("resource_name") or finding.get("container_name") or "Unknown"
             rule_id = finding.get("rule_id", "N/A")
             title = finding.get("title", "No title")
-            evidence = str(finding.get("evidence", ""))[:120]
+            evidence_raw = finding.get("evidence")
+            evidence = str(evidence_raw)[:120] if evidence_raw else ""
 
             with st.expander(
                 f"[{sev}] {resource} — {rule_id}: {title}",
@@ -424,7 +428,7 @@ elif page == "Vulnerabilities":
                     "Fixed In": v.get("fixed_version", "N/A"),
                     "Severity": v.get("severity", "N/A"),
                     "CVSS": v.get("cvss_score", "N/A"),
-                    "KEV": "⚠️ Yes" if v.get("is_kev") else "No",
+                    "KEV": "⚠️ Yes" if (v.get("is_kev") or v.get("exploited_in_wild")) else "No",
                     "Scan ID": v.get("scan_id", "N/A"),
                 }
             )
@@ -436,7 +440,7 @@ elif page == "Vulnerabilities":
             color = SEVERITY_COLORS.get(str(val).upper(), "#6b7280")
             return f"color: {color}; font-weight: bold;"
 
-        styled = df_vulns.style.applymap(color_severity, subset=["Severity"])
+        styled = df_vulns.style.map(color_severity, subset=["Severity"])
         st.dataframe(styled, use_container_width=True, height=600)
 
 
@@ -555,7 +559,7 @@ elif page == "Reports":
             "Select Scan",
             list(scan_options.keys()),
             format_func=lambda sid: (
-                f"Scan {sid} — {scan_options[sid].get('type', 'N/A')} — {scan_options[sid].get('status', 'N/A')}"
+                f"Scan {sid} — {scan_options[sid].get('scan_type') or scan_options[sid].get('type', 'N/A')} — {scan_options[sid].get('status', 'N/A')}"
             ),
         )
 
@@ -590,7 +594,7 @@ elif page == "Reports":
                 if meta:
                     m1, m2, m3 = st.columns(3)
                     m1.metric("Scan ID", meta.get("id", selected_scan_id))
-                    m2.metric("Type", meta.get("type", "N/A"))
+                    m2.metric("Type", meta.get("scan_type") or meta.get("type", "N/A"))
                     m3.metric("Status", meta.get("status", "N/A"))
 
             # ── Findings by severity ───────────
@@ -632,7 +636,7 @@ elif page == "Reports":
 
             # ── Top 10 Risks ───────────────────
             with st.expander("🏆 Top 10 Risks", expanded=False):
-                top_risks = report_data.get("top_risks", [])
+                top_risks = report_data.get("top_risks") or report_data.get("top_10_risks", [])
                 if top_risks:
                     df_top = pd.DataFrame(top_risks)
                     st.dataframe(df_top, use_container_width=True)

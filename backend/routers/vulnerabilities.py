@@ -1,12 +1,14 @@
 """
-Vulnerabilities router – GET /vulnerabilities, GET /vulnerabilities/{id}
+Vulnerabilities router - GET /vulnerabilities, GET /vulnerabilities/{id}
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from datetime import datetime
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from database.connection import get_db
@@ -16,24 +18,51 @@ router = APIRouter()
 
 
 # ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _serialize_vulnerability(vuln: Vulnerability) -> VulnerabilityOut:
+    return VulnerabilityOut(
+        id=vuln.id,
+        scan_id=vuln.scan_id,
+        container_name=vuln.container_name,
+        package_name=vuln.package_name,
+        installed_version=vuln.installed_version,
+        fixed_version=vuln.fixed_version,
+        cve_id=vuln.cve_id,
+        severity=vuln.severity,
+        cvss_score=vuln.cvss_score,
+        description=vuln.description,
+        source=vuln.source,
+        exploited_in_wild=bool(vuln.exploited_in_wild),
+        is_kev=bool(vuln.exploited_in_wild),
+        url=vuln.url,
+        created_at=vuln.created_at,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Pydantic response models
 # ---------------------------------------------------------------------------
 
 
 class VulnerabilityOut(BaseModel):
     id: int
-    scan_id: int
-    container_id: Optional[int] = None
-    cve_id: Optional[str] = None
+    scan_id: str
+    container_name: Optional[str] = None
     package_name: Optional[str] = None
-    package_version: Optional[str] = None
+    installed_version: Optional[str] = None
     fixed_version: Optional[str] = None
+    cve_id: Optional[str] = None
     severity: Optional[str] = None
+    cvss_score: Optional[float] = None
     description: Optional[str] = None
-    details: Optional[Dict[str, Any]] = None
-
-    class Config:
-        from_attributes = True
+    source: Optional[str] = None
+    exploited_in_wild: bool = False
+    is_kev: bool = False
+    url: Optional[str] = None
+    created_at: Optional[datetime] = None
 
 
 # ---------------------------------------------------------------------------
@@ -43,7 +72,7 @@ class VulnerabilityOut(BaseModel):
 
 @router.get("/vulnerabilities", response_model=List[VulnerabilityOut])
 def list_vulnerabilities(
-    scan_id: Optional[int] = None,
+    scan_id: Optional[str] = None,
     severity: Optional[str] = None,
     skip: int = 0,
     limit: int = 100,
@@ -54,8 +83,9 @@ def list_vulnerabilities(
     if scan_id is not None:
         q = q.filter(Vulnerability.scan_id == scan_id)
     if severity is not None:
-        q = q.filter(Vulnerability.severity == severity.upper())
-    return q.offset(skip).limit(limit).all()
+        q = q.filter(func.upper(Vulnerability.severity) == severity.upper())
+    rows = q.offset(skip).limit(limit).all()
+    return [_serialize_vulnerability(row) for row in rows]
 
 
 @router.get("/vulnerabilities/{vuln_id}", response_model=VulnerabilityOut)
@@ -64,4 +94,4 @@ def get_vulnerability(vuln_id: int, db: Session = Depends(get_db)):
     vuln = db.query(Vulnerability).filter(Vulnerability.id == vuln_id).first()
     if not vuln:
         raise HTTPException(status_code=404, detail=f"Vulnerability {vuln_id} not found")
-    return vuln
+    return _serialize_vulnerability(vuln)

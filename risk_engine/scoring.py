@@ -81,7 +81,7 @@ class RiskScorer:
         if network_mode == "host":
             score += 40.0
 
-        # Published ports
+        # Published ports (list of port strings/dicts, or Docker NetworkSettings.Ports dict)
         ports = config.get("ports") or config.get("ports_json") or []
         if isinstance(ports, str):
             import json
@@ -89,6 +89,16 @@ class RiskScorer:
                 ports = json.loads(ports)
             except (json.JSONDecodeError, TypeError):
                 ports = []
+        if isinstance(ports, dict):
+            extracted_ports = []
+            for container_port, bindings in ports.items():
+                if bindings:
+                    for b in bindings:
+                        if isinstance(b, dict) and b.get("HostPort"):
+                            extracted_ports.append(b["HostPort"])
+                else:
+                    extracted_ports.append(str(container_port).split("/", 1)[0])
+            ports = extracted_ports
         if ports:
             score += min(len(ports) * 10, 30)
 
@@ -146,7 +156,7 @@ class RiskScorer:
         if user in ("", "root", "0"):
             score += 20.0
 
-        # Dangerous capabilities
+        # Dangerous capabilities (list or Docker {"add": [...], "drop": [...]} dict)
         caps = config.get("capabilities") or config.get("cap_add") or []
         if isinstance(caps, str):
             import json
@@ -154,7 +164,9 @@ class RiskScorer:
                 caps = json.loads(caps)
             except (json.JSONDecodeError, TypeError):
                 caps = []
-        dangerous = set(c.upper() for c in caps) & self.DANGEROUS_CAPS
+        if isinstance(caps, dict):
+            caps = caps.get("add") or []
+        dangerous = set(str(c).upper() for c in caps) & self.DANGEROUS_CAPS
         if dangerous:
             score += min(len(dangerous) * 10, 25)
 
