@@ -22,6 +22,7 @@ from database.models import (
     Remediation as RemediationRecord,
     RiskAssessment,
     Scan,
+    Vulnerability,
 )
 from detection.detection_engine import DetectionEngine
 from detection.docker_rules import get_all_docker_rules
@@ -30,6 +31,10 @@ from discovery.docker_discovery import DockerDiscovery
 from discovery.kubernetes_discovery import KubernetesDiscovery
 from remediation.recommendations import RemediationEngine
 from risk_engine.prioritization import RiskPrioritizer
+from vulnerability.cve_correlator import CVECorrelator
+from vulnerability.inventory import SoftwareInventory
+from vulnerability.nvd_client import NVDClient
+from vulnerability.osv_client import OSVClient
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +65,13 @@ class ScanService:
     # ------------------------------------------------------------------ #
     # Docker scan
     # ------------------------------------------------------------------ #
-    def run_docker_scan(self, db: Session, scan_id: Optional[str] = None) -> dict:
+    def run_docker_scan(
+        self,
+        db: Session,
+        scan_id: Optional[str] = None,
+        include_vulnerabilities: bool = True,
+        max_packages_per_container: int = 25,
+    ) -> dict:
         """Run a full Docker security assessment pipeline.
 
         If ``scan_id`` is provided, updates that existing Scan record;
@@ -114,23 +125,38 @@ class ScanService:
             # 4. Store findings and keep references for FK linking
             finding_map = self._store_findings(db, active_scan_id, findings, "docker")
 
-            # 5. Risk assessment (with real configs for exposure/impact scoring)
-            prioritized = self.risk_prioritizer.prioritize_findings(
-                findings, configs=configs_by_name
-            )
-            self._store_risk_assessments(db, active_scan_id, prioritized, finding_map)
+            # 5. Vulnerability inventory & CVE correlation (best-effort)
+            vuln_records: list[dict[str, Any]] = []
+            vuln_map: dict[tuple[str, str], int] = {}
+            if include_vulnerabilities:
+                vuln_records = self._collect_container_vulnerabilities(
+                    containers, max_packages_per_container=max_packages_per_container
+                )
+                if vuln_records:
+                    vuln_map = self._store_vulnerabilities(db, active_scan_id, vuln_records)
 
-            # 6. Remediation recommendations
+            # 6. Risk assessment (with real configs & CVEs for scoring)
+            prioritized = self.risk_prioritizer.prioritize_findings(
+                findings,
+                vulnerabilities=vuln_records or None,
+                configs=configs_by_name,
+            )
+            self._store_risk_assessments(
+                db, active_scan_id, prioritized, finding_map, vuln_map
+            )
+
+            # 7. Remediation recommendations
             remediations = self.remediation_engine.get_recommendations_for_findings(findings)
             self._store_remediations(db, remediations, finding_map)
 
-            # 7. Finalise scan record
+            # 8. Finalise scan record
             summary = engine.get_summary(findings)
+            summary["total_vulnerabilities"] = len(vuln_records)
             scan.status = "completed"
             scan.completed_at = _utcnow()
             scan.total_containers = len(containers)
             scan.total_findings = len(findings)
-            scan.total_vulnerabilities = 0
+            scan.total_vulnerabilities = len(vuln_records)
             scan.summary_json = json.dumps(summary)
             db.commit()
 
@@ -139,6 +165,7 @@ class ScanService:
                 "status": "completed",
                 "containers": len(containers),
                 "findings": len(findings),
+                "vulnerabilities": len(vuln_records),
                 "summary": summary,
             }
 
@@ -384,21 +411,131 @@ class ScanService:
         db.commit()
         return finding_map
 
+    # ------------------------------------------------------------------ #
+    # Vulnerability collection helper
+    # ------------------------------------------------------------------ #
+    def _collect_container_vulnerabilities(
+        self,
+        containers: list[dict],
+        max_packages_per_container: int = 25,
+    ) -> list[dict[str, Any]]:
+        """Extract packages from running containers and correlate with CVEs."""
+        vuln_records: list[dict[str, Any]] = []
+        try:
+            inv_collector = SoftwareInventory()
+            correlator = CVECorrelator(NVDClient(), OSVClient())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to initialise vulnerability scanners: %s", exc)
+            return vuln_records
+
+        for c in containers:
+            if str(c.get("status", "")).lower() != "running":
+                continue
+            cid = c.get("full_id") or c.get("id", "")
+            cname = c.get("name", "")
+            if not cid:
+                continue
+            try:
+                packages = inv_collector.extract_packages_from_container(cid)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Package extraction failed for %s: %s", cname or cid, exc)
+                continue
+
+            if not packages:
+                continue
+            if max_packages_per_container > 0:
+                packages = packages[:max_packages_per_container]
+
+            try:
+                correlations = correlator.correlate_packages(packages)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("CVE correlation failed for %s: %s", cname or cid, exc)
+                continue
+
+            for corr in correlations:
+                pkg_name = corr.get("package_name", "")
+                inst_ver = corr.get("installed_version", "")
+                for v in corr.get("vulnerabilities", []):
+                    raw_sev = str(v.get("severity") or "UNKNOWN").upper()
+                    if raw_sev not in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"):
+                        raw_sev = "UNKNOWN"
+                    fixed_ver = ""
+                    for av in v.get("affected_versions") or []:
+                        if isinstance(av, str) and av.startswith("fixed:"):
+                            fixed_ver = av.split("fixed:", 1)[1].strip()
+                            break
+                    refs = v.get("references") or []
+                    url = str(refs[0])[:500] if refs else ""
+                    in_kev = bool(v.get("in_cisa_kev") or v.get("exploited_in_wild"))
+                    vuln_records.append(
+                        {
+                            "container_name": cname,
+                            "package_name": pkg_name,
+                            "installed_version": inst_ver,
+                            "fixed_version": fixed_ver,
+                            "cve_id": v.get("id", ""),
+                            "severity": raw_sev,
+                            "cvss_score": v.get("cvss_score"),
+                            "description": v.get("description") or v.get("summary") or "",
+                            "source": v.get("source", "nvd"),
+                            "exploited_in_wild": in_kev,
+                            "in_cisa_kev": in_kev,
+                            "references": refs,
+                            "url": url,
+                        }
+                    )
+        return vuln_records
+
+    def _store_vulnerabilities(
+        self,
+        db: Session,
+        scan_id: str,
+        vuln_records: list[dict[str, Any]],
+    ) -> dict[tuple[str, str], int]:
+        vuln_map: dict[tuple[str, str], int] = {}
+        for v in vuln_records:
+            cve_id = v.get("cve_id", "")
+            container_name = v.get("container_name", "")
+            record = Vulnerability(
+                scan_id=scan_id,
+                container_name=container_name,
+                package_name=v.get("package_name", ""),
+                installed_version=v.get("installed_version", ""),
+                fixed_version=v.get("fixed_version", ""),
+                cve_id=cve_id,
+                severity=str(v.get("severity", "UNKNOWN")).upper(),
+                cvss_score=v.get("cvss_score"),
+                description=v.get("description", ""),
+                source=v.get("source", ""),
+                exploited_in_wild=bool(v.get("exploited_in_wild", False)),
+                url=v.get("url", ""),
+            )
+            db.add(record)
+            db.flush()
+            if cve_id and (cve_id, container_name) not in vuln_map:
+                vuln_map[(cve_id, container_name)] = record.id
+        db.commit()
+        return vuln_map
+
     def _store_risk_assessments(
         self,
         db: Session,
         scan_id: str,
         assessments: list[dict],
         finding_map: Optional[dict[tuple[str, str], int]] = None,
+        vuln_map: Optional[dict[tuple[str, str], int]] = None,
     ) -> None:
         finding_map = finding_map or {}
+        vuln_map = vuln_map or {}
         for a in assessments:
             resource_name = a.get("resource_name", "")
             rule_id = a.get("rule_id", "")
             finding_id = finding_map.get((rule_id, resource_name))
+            vulnerability_id = None if finding_id is not None else vuln_map.get((rule_id, resource_name))
             record = RiskAssessment(
                 scan_id=scan_id,
                 finding_id=finding_id,
+                vulnerability_id=vulnerability_id,
                 resource_name=resource_name,
                 risk_score=a.get("risk_score", 0.0),
                 risk_level=str(a.get("risk_level", "LOW")).upper(),

@@ -106,11 +106,15 @@ def _build_scan_summary(db: Session, scan: Scan) -> ScanSummary:
 # ---------------------------------------------------------------------------
 
 
-def _run_docker_scan_task(scan_id: str) -> None:
+def _run_docker_scan_task(scan_id: str, include_vulnerabilities: bool = True) -> None:
     db = SessionLocal()
     try:
         service = ScanService()
-        service.run_docker_scan(db, scan_id=scan_id)
+        service.run_docker_scan(
+            db,
+            scan_id=scan_id,
+            include_vulnerabilities=include_vulnerabilities,
+        )
     except Exception:  # noqa: BLE001
         logger.exception("Background Docker scan task failed for scan %s", scan_id)
         db.rollback()
@@ -146,7 +150,14 @@ def _run_kubernetes_scan_task(scan_id: str, namespace: str) -> None:
 
 
 @router.post("/scan/docker", response_model=ScanResponse, status_code=202)
-def trigger_docker_scan(background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+def trigger_docker_scan(
+    background_tasks: BackgroundTasks,
+    include_vulnerabilities: bool = Query(
+        default=True,
+        description="Extract installed packages and correlate with NVD/OSV/CISA KEV",
+    ),
+    db: Session = Depends(get_db),
+):
     """Trigger an asynchronous Docker container security scan."""
     scan = Scan(
         id=str(uuid.uuid4()),
@@ -157,7 +168,7 @@ def trigger_docker_scan(background_tasks: BackgroundTasks, db: Session = Depends
     db.add(scan)
     db.commit()
     db.refresh(scan)
-    background_tasks.add_task(_run_docker_scan_task, scan.id)
+    background_tasks.add_task(_run_docker_scan_task, scan.id, include_vulnerabilities)
     return ScanResponse(scan_id=scan.id, status="running", message="Docker scan started")
 
 
