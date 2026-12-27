@@ -28,9 +28,19 @@ class APIClient:
         except Exception:
             return None
 
-    def _post(self, path: str, data: Optional[Dict] = None) -> Any:
+    def _post(
+        self,
+        path: str,
+        data: Optional[Dict] = None,
+        params: Optional[Dict] = None,
+    ) -> Any:
         try:
-            response = self.session.post(f"{self.base_url}{path}", json=data or {}, timeout=30)
+            response = self.session.post(
+                f"{self.base_url}{path}",
+                json=data or {},
+                params=params,
+                timeout=30,
+            )
             response.raise_for_status()
             return response.json()
         except requests.exceptions.ConnectionError:
@@ -139,12 +149,15 @@ class APIClient:
         result = self._get(f"/reports/{scan_id}")
         return result if result else {}
 
-    def start_docker_scan(self) -> Dict:
+    def start_docker_scan(self, include_vulnerabilities: bool = True) -> Dict:
         """Trigger a new Docker scan."""
-        result = self._post("/scan/docker")
+        result = self._post(
+            "/scan/docker",
+            params={"include_vulnerabilities": str(include_vulnerabilities).lower()},
+        )
         return result if result else {}
 
-    def start_kubernetes_scan(self) -> Dict:
+    def start_kubernetes_scan(self, namespace: str = "default") -> Dict:
         """Trigger a new Kubernetes scan."""
-        result = self._post("/scan/kubernetes")
+        result = self._post("/scan/kubernetes", params={"namespace": namespace})
         return result if result else {}
